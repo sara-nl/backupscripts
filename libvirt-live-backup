@@ -45,6 +45,8 @@
 #              the result of a backup job is unknown;
 #              replace the XML together with the images;
 #              refuse concurrent runs - Onno & Claude
+# 2026-12-14 - Sync the backup to disk before replacing the previous one;
+#              add --pause option - Onno & Claude
 
 # We parse the output and error messages of virsh, so they should not be translated.
 export LC_ALL=C
@@ -78,11 +80,12 @@ LOCKFILE="${LOCKFILE:-/run/libvirt-live-backup.lock}"
 
 show_help() {
     echo
-    echo " Usage: $MYNAME [ -s | -a | -e | -f | -t | -d | -h ]"
+    echo " Usage: $MYNAME [ -s | -a | -e | -f | -p | -t | -d | -h ]"
     echo "  -a | --all       : Backup all running servers"
     echo "  -d | --debug     : Debug mode (show backup job progress)"
     echo "  -e | --exclude   : Exclude list, comma separated"
     echo "  -f | --file      : File with an exclude list, comma or newline separated"
+    echo "  -p | --pause     : Seconds to pause between VMs, to let disk I/O settle (default: 0)"
     echo "  -s | --single    : Backup a single server (string)"
     echo "  -t | --targetdir : Target dir (Local dir to back up to.)"
     echo "  -h | --help      : Show this menu"
@@ -98,6 +101,8 @@ show_help() {
 ##############################################################
 #   Basic checks
 ##############################################################
+
+PAUSE=0
 
 # Read the given arguments
 while [[ $# -gt 0 ]]
@@ -116,6 +121,9 @@ do
                         ;;
         -f|--file)      EXCLUDE_FILE="$2"
                         shift # past argument
+                        ;;
+        -p|--pause)     PAUSE="$2"
+                        shift # next argument
                         ;;
         -t|--targetdir) TARGETDIR="$2"
                         shift # next argument
@@ -148,6 +156,11 @@ fi
 # QEMU writes the backup itself, so the target must be a local dir.
 if [[ "$TARGETDIR" == *:* ]] ; then
     echo "ERROR: target dir '$TARGETDIR' looks like a remote location. Only local dirs are supported."
+    exit 1
+fi
+
+if ! [[ "$PAUSE" =~ ^[0-9]+$ ]] ; then
+    echo "ERROR: --pause requires a whole number of seconds, not '$PAUSE'."
     exit 1
 fi
 
@@ -462,6 +475,12 @@ backup_vm() {
   for tmpfile in "${TMPFILES[@]}" ; do
     fallocate --dig-holes "$tmpfile" || return 1
   done
+  # Make sure the new backup is really on disk before we replace the previous one.
+  # This also prevents pending writes from piling up when we back up many VMs.
+  if ! sync --file-system "$TARGETDIR" ; then
+    echo "ERROR: could not sync the backup of '$VM' to disk."
+    return 1
+  fi
   # Replace the previous backup with the new one.
   for tmpfile in "${TMPFILES[@]}" "$XMLTMP" ; do
     echo "  ${tmpfile%.tmp}"
@@ -529,6 +548,7 @@ trap cleanup_vm EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
+PAUSE_NEEDED=''
 # fd 3, so nothing in the loop can eat the VM list from stdin.
 while read -r VM <&3 ; do
     [ -z "$VM" ] && continue
@@ -537,6 +557,13 @@ while read -r VM <&3 ; do
         echo "Excluding VM '$VM'."
         continue
     fi
+
+    # Pause only between backups; not for excluded VMs or after the last one.
+    if [ -n "$PAUSE_NEEDED" ] && [ "$PAUSE" -gt 0 ] ; then
+        echo "Pausing $PAUSE seconds..."
+        sleep "$PAUSE"
+    fi
+    PAUSE_NEEDED=1
 
     CURRENT_VM="$VM"
     backup_vm "$VM" || FAILED_VMS+=("$VM")
