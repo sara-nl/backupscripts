@@ -47,6 +47,7 @@
 #              refuse concurrent runs - Onno & Claude
 # 2026-12-14 - Sync the backup to disk before replacing the previous one;
 #              add --pause option - Onno & Claude
+# 2026-12-14 - Normalize the target dir; relative paths work too - Onno & Claude
 
 # We parse the output and error messages of virsh, so they should not be translated.
 export LC_ALL=C
@@ -158,6 +159,9 @@ if [[ "$TARGETDIR" == *:* ]] ; then
     echo "ERROR: target dir '$TARGETDIR' looks like a remote location. Only local dirs are supported."
     exit 1
 fi
+
+# QEMU needs absolute paths. -m: the target dir doesn't have to exist yet.
+TARGETDIR=$(realpath -m -- "$TARGETDIR") || exit 1
 
 if ! [[ "$PAUSE" =~ ^[0-9]+$ ]] ; then
     echo "ERROR: --pause requires a whole number of seconds, not '$PAUSE'."

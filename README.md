@@ -40,3 +40,6 @@ Makes a backup of a running libvirt virtual machine to a local dir, using the li
 * Refuses to back up into a dir that contains VM images (of any VM), so the originals can never be overwritten. Two disks with the same file name are refused too.
 * With the qemu-guest-agent installed in the VM, filesystems are frozen just for the moment the backup starts.
 * The target dir must be writable for QEMU (and allowed by SELinux/AppArmor).
+* Preferably use a target dir on a different filesystem or volume than the VM images, to limit the impact of the backup on the disk I/O of the VMs.
+* While a backup job runs, QEMU copies the original data to the backup before a guest overwrites it (copy-before-write). So VMs that write a lot are slower during the job. This is not a freeze.
+* Exclude `*.tmp` in the target dir from your backup client (such as duplicity); these files are incomplete or unverified backups.

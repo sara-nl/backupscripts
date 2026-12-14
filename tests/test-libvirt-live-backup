@@ -7,7 +7,7 @@
 # 2026-12-14 - Initial version - Onno & Claude
 
 SCRIPT="$(dirname "$(realpath "$0")")/../libvirt-live-backup"
-WORK=$(mktemp -d)
+WORK=$(realpath "$(mktemp -d)")
 trap 'rm -rf "$WORK"' EXIT
 FAILURES=0
 
@@ -237,6 +237,25 @@ for value in abc -5 1.5 "" ; do
   check "clear message" output_has "--pause requires"
   check "virsh not called" test ! -e "$STATE/calls"
 done
+
+setup "target dir with double and trailing slashes"
+TARGET="$STATE//backups/" run
+check "exit code 0" succeeded
+check "backup and XML replaced" new_backup
+check "path is normalized" output_has "to '$STATE/backups' ..."
+
+setup "relative target dir"
+cd "$STATE" || exit 1
+TARGET="backups" run
+cd "$OLDPWD" || exit 1
+check "exit code 0" succeeded
+check "backup and XML replaced" new_backup
+check "path is absolute" output_has "to '$STATE/backups' ..."
+
+setup "target dir doesn't exist yet"
+TARGET="$STATE/new/dir" run
+check "exit code 0" succeeded
+check "backup written" test -s "$STATE/new/dir/a.qcow2"
 
 setup "interrupted while the job is running"
 touch "$STATE/interrupt"
