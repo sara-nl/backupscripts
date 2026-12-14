@@ -33,7 +33,9 @@ Makes a backup of a running libvirt virtual machine to a local dir, using the li
 * Supports multiple disks per VM; cdroms etc. are skipped.
 * Can back up all running VMs with `--all`.
 * Each disk is backed up as a sparse file with the name and format (qcow2 or raw) of the original image, replacing the previous backup, so the target dir does not fill up.
-* The persistent VM definition is saved as `<vm>.xml`.
+* The persistent VM definition is saved as `<vm>.xml`. It is replaced together with the disk images, after a successful backup job.
+* If the result of a backup job can't be determined, the new files are kept as `*.tmp` until the next backup of that VM, and the VM is reported as failed.
+* Only one instance can run at a time (lock file `/run/libvirt-live-backup.lock`).
 * Refuses to back up into a dir that contains VM images (of any VM), so the originals can never be overwritten. Two disks with the same file name are refused too.
 * With the qemu-guest-agent installed in the VM, filesystems are frozen just for the moment the backup starts.
 * The target dir must be writable for QEMU (and allowed by SELinux/AppArmor).
