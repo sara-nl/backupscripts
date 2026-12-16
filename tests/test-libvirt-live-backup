@@ -1,0 +1,289 @@
+#!/bin/bash
+
+# Tests libvirt-live-backup with a fake virsh, so no libvirt or root is needed.
+# Usage: tests/test-libvirt-live-backup
+
+# Changelog
+# 2026-12-14 - Initial version - Onno & Claude
+
+SCRIPT="$(dirname "$(realpath "$0")")/../libvirt-live-backup"
+WORK=$(realpath "$(mktemp -d)")
+trap 'rm -rf "$WORK"' EXIT
+FAILURES=0
+
+mkdir "$WORK/bin"
+# The fake virsh keeps its state in $STATE:
+#   busy           : number of domjobinfo calls that will fail on the job lock
+#   busy_completed : same, for domjobinfo --completed
+#   polls          : number of polls that the job will keep running
+#   job            : exists while a job is running
+#   result         : job type that --completed reports
+#   vms            : names of the running VMs
+#   calls          : log of all calls, including sleep and sync
+cat > "$WORK/bin/virsh" <<'VIRSH'
+#!/bin/bash
+echo "$*" >> "$STATE/calls"
+busy() {
+  n=$(cat "$STATE/$1" 2>/dev/null || echo 0)
+  [ "$n" -gt 0 ] || return 1
+  echo $((n - 1)) > "$STATE/$1"
+  echo "error: Timed out during operation: cannot acquire state change lock (held by monitor=qemu-event)" >&2
+}
+case "$1" in
+  version)     echo "Using library: libvirt 10.0.0"
+               echo "Running hypervisor: QEMU 8.2.0" ;;
+  list)        cat "$STATE/vms" ;;
+  domstate)    cat "$STATE/domstate" ;;
+  dumpxml)     echo "<domain><source file='$STATE/images/a.qcow2'/></domain>" ;;
+  domblklist)  printf 'Type Device Target Source\n-----\n'
+               # The disks of testvm are a and b; other VMs get their own names.
+               prefix="$2-"
+               [ "$2" = "testvm" ] && prefix=""
+               echo "file disk vda $STATE/images/${prefix}a.qcow2"
+               echo "file disk vdb $STATE/images/${prefix}b.qcow2" ;;
+  domfsfreeze|domfsthaw) ;;
+  backup-begin)
+    touch "$STATE/job"
+    sed -n "s/.*<target file='\([^']*\)'.*/\1/p" "$4" | while read -r f ; do echo new > "$f" ; done
+    [ -f "$STATE/busy_after_begin" ] && mv "$STATE/busy_after_begin" "$STATE/busy"
+    [ -f "$STATE/shutdown_after_begin" ] && echo "shut off" > "$STATE/domstate"
+    exit 0 ;;
+  domjobinfo)
+    if [ "$(cat "$STATE/domstate")" = "shut off" ] ; then
+      echo "error: Requested operation is not valid: domain is not running" >&2
+      exit 1
+    fi
+    if [ "$3" = "--completed" ] ; then
+      busy busy_completed && exit 1
+      echo "Job type:         $(cat "$STATE/result")"
+      exit
+    fi
+    busy busy && exit 1
+    polls=$(cat "$STATE/polls")
+    if [ -f "$STATE/job" ] && [ "$polls" -gt 0 ] ; then
+      echo $((polls - 1)) > "$STATE/polls"
+      echo "Job type:         Unbounded"
+    else
+      rm -f "$STATE/job"
+      echo "Job type:         None"
+    fi ;;
+  domjobabort) rm -f "$STATE/job" ;;
+  *)           echo "fake virsh: unexpected call: $*" >&2 ; exit 1 ;;
+esac
+VIRSH
+echo 'echo "file format: qcow2"' > "$WORK/bin/qemu-img"
+# Don't really wait; optionally interrupt the script instead.
+cat > "$WORK/bin/sleep" <<'SLEEP'
+echo "sleep $*" >> "$STATE/calls"
+[ ! -f "$STATE/interrupt" ] || kill -TERM $PPID
+SLEEP
+# Log whether the previous backup was still there at the time of the sync.
+cat > "$WORK/bin/sync" <<'SYNC'
+echo "sync $* previous=$(cat "$STATE/backups/a.qcow2")" >> "$STATE/calls"
+[ ! -f "$STATE/sync_fails" ]
+SYNC
+# Don't depend on hole punching support of the filesystem.
+echo '[ ! -f "$STATE/fallocate_fails" ]' > "$WORK/bin/fallocate"
+sed -i '1i #!/bin/bash' "$WORK/bin/qemu-img" "$WORK/bin/sleep" "$WORK/bin/sync" "$WORK/bin/fallocate"
+chmod +x "$WORK/bin/"*
+
+setup() {
+  # Starts a new test, with a previous backup in place.
+  echo "Test: $1"
+  export STATE="$WORK/state"
+  export LOCKFILE="$WORK/lock"
+  TARGET="$STATE/backups"
+  rm -rf "$STATE"
+  mkdir -p "$STATE/images" "$TARGET"
+  echo running > "$STATE/domstate"
+  echo testvm > "$STATE/vms"
+  echo 2 > "$STATE/polls"
+  echo Completed > "$STATE/result"
+  for f in a.qcow2 b.qcow2 testvm.xml ; do echo old > "$TARGET/$f" ; done
+}
+
+run() {
+  # Usage: run [arguments for the script]; by default, only testvm is backed up.
+  [ $# -eq 0 ] && set -- --single testvm
+  OUTPUT=$(PATH="$WORK/bin:$PATH" bash "$SCRIPT" "$@" --targetdir "$TARGET" 2>&1)
+  RESULT=$?
+}
+
+check() {
+  # Usage: check <description> <command...>
+  local description="$1"
+  shift
+  if "$@" ; then
+    echo "  ok: $description"
+  else
+    echo "  FAILED: $description"
+    sed 's/^/    | /' <<<"$OUTPUT"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+succeeded()    { [ "$RESULT" -eq 0 ] ; }
+failed()       { [ "$RESULT" -ne 0 ] ; }
+output_has()   { grep --quiet --fixed-strings -- "$1" <<<"$OUTPUT" ; }
+not_output_has() { ! output_has "$1" ; }
+called()       { grep --quiet -- "^$1" "$STATE/calls" ; }
+not_called()   { ! called "$1" ; }
+count_calls()  { grep --count -- "^$1" "$STATE/calls" ; }
+no_tmpfiles()  { ! compgen -G "$TARGET/*.tmp" >/dev/null ; }
+tmpfiles_kept() {
+  [ -s "$TARGET/a.qcow2.tmp" ] && [ -s "$TARGET/b.qcow2.tmp" ] && [ -s "$TARGET/testvm.xml.tmp" ]
+}
+old_backup() {
+  [ "$(cat "$TARGET/a.qcow2" "$TARGET/b.qcow2" "$TARGET/testvm.xml")" = $'old\nold\nold' ]
+}
+new_backup() {
+  [ "$(cat "$TARGET/a.qcow2" "$TARGET/b.qcow2")" = $'new\nnew' ] \
+  && grep --quiet '<domain>' "$TARGET/testvm.xml"
+}
+
+setup "normal backup"
+run
+check "exit code 0" succeeded
+check "backup and XML replaced" new_backup
+check "no .tmp files left" no_tmpfiles
+check "synced before replacing the previous backup" called "sync --file-system $TARGET previous=old"
+
+setup "job lock busy while polling and for the final status"
+echo 3 > "$STATE/busy_after_begin"
+echo 2 > "$STATE/busy_completed"
+run
+check "exit code 0" succeeded
+check "backup and XML replaced" new_backup
+check "no .tmp files left" no_tmpfiles
+
+setup "job lock stays busy"
+echo 1000 > "$STATE/busy_after_begin"
+run
+check "exit code not 0" failed
+check "previous backup untouched" old_backup
+check ".tmp files kept" tmpfiles_kept
+check ".tmp files reported" output_has "$TARGET/a.qcow2.tmp"
+check "job not aborted" not_called domjobabort
+
+echo "Test: next run, while the job of the previous run is still running"
+echo 0 > "$STATE/busy"
+echo 1000 > "$STATE/polls"
+rm "$STATE/calls"
+run
+check "exit code not 0" failed
+check ".tmp files kept" tmpfiles_kept
+check "no new job started" not_called backup-begin
+
+echo "Test: next run, after the job of the previous run has ended"
+echo 0 > "$STATE/polls"
+run
+check "exit code 0" succeeded
+check "backup and XML replaced" new_backup
+check "no .tmp files left" no_tmpfiles
+
+setup "final status unknown"
+echo None > "$STATE/result"
+run
+check "exit code not 0" failed
+check "previous backup untouched" old_backup
+check ".tmp files kept" tmpfiles_kept
+
+setup "backup job failed"
+echo Failed > "$STATE/result"
+run
+check "exit code not 0" failed
+check "previous backup untouched" old_backup
+check "no .tmp files left" no_tmpfiles
+
+setup "VM shut down during the backup"
+touch "$STATE/shutdown_after_begin"
+run
+check "exit code not 0" failed
+check "previous backup untouched" old_backup
+check "no .tmp files left" no_tmpfiles
+
+setup "punching holes fails"
+touch "$STATE/fallocate_fails"
+run
+check "exit code not 0" failed
+check "previous backup untouched" old_backup
+check "no .tmp files left" no_tmpfiles
+
+setup "sync fails"
+touch "$STATE/sync_fails"
+run
+check "exit code not 0" failed
+check "previous backup untouched" old_backup
+check "no .tmp files left" no_tmpfiles
+
+setup "pause between VMs, but not for excluded VMs"
+printf '%s\n' excluded1 testvm vm2 excluded2 vm3 excluded3 > "$STATE/vms"
+run --all --exclude excluded1,excluded2,excluded3 --pause 42
+check "exit code 0" succeeded
+check "3 VMs backed up" test "$(count_calls backup-begin)" -eq 3
+check "2 pauses" test "$(count_calls 'sleep 42$')" -eq 2
+
+setup "no pause by default"
+printf '%s\n' testvm vm2 > "$STATE/vms"
+run --all
+check "exit code 0" succeeded
+check "2 VMs backed up" test "$(count_calls backup-begin)" -eq 2
+check "no pause" not_output_has "Pausing"
+
+for value in abc -5 1.5 "" ; do
+  setup "invalid pause '$value'"
+  run --single testvm --pause "$value"
+  check "exit code not 0" failed
+  check "clear message" output_has "--pause requires"
+  check "virsh not called" test ! -e "$STATE/calls"
+done
+
+setup "target dir with double and trailing slashes"
+TARGET="$STATE//backups/" run
+check "exit code 0" succeeded
+check "backup and XML replaced" new_backup
+check "path is normalized" output_has "to '$STATE/backups' ..."
+
+setup "relative target dir"
+cd "$STATE" || exit 1
+TARGET="backups" run
+cd "$OLDPWD" || exit 1
+check "exit code 0" succeeded
+check "backup and XML replaced" new_backup
+check "path is absolute" output_has "to '$STATE/backups' ..."
+
+setup "target dir doesn't exist yet"
+TARGET="$STATE/new/dir" run
+check "exit code 0" succeeded
+check "backup written" test -s "$STATE/new/dir/a.qcow2"
+
+setup "interrupted while the job is running"
+touch "$STATE/interrupt"
+run
+check "exit code 143" test "$RESULT" -eq 143
+check "job aborted" called domjobabort
+check "previous backup untouched" old_backup
+check "no .tmp files left" no_tmpfiles
+
+setup "concurrent run"
+exec 8>"$LOCKFILE"
+flock 8
+run
+exec 8>&-
+check "exit code not 0" failed
+check "clear message" output_has "already running"
+check "virsh not called" test ! -e "$STATE/calls"
+
+setup "lock file can't be opened"
+export LOCKFILE="$WORK/nonexistent/lock"
+run
+check "exit code not 0" failed
+check "clear message" output_has "can't open lock file"
+check "virsh not called" test ! -e "$STATE/calls"
+
+echo
+if [ $FAILURES -gt 0 ] ; then
+  echo "$FAILURES check(s) FAILED."
+  exit 1
+fi
+echo "All checks passed."

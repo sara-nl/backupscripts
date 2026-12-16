@@ -41,6 +41,16 @@
 #              back up the inactive (persistent) XML;
 #              refuse to back up into a dir with VM images - Onno & Claude
 # 2026-10-09 - Retry thawing and report VMs that stay frozen - Onno & Claude
+# 2026-12-14 - Retry when libvirt's job lock is busy, and keep the .tmp files if
+#              the result of a backup job is unknown;
+#              replace the XML together with the images;
+#              refuse concurrent runs - Onno & Claude
+# 2026-12-14 - Sync the backup to disk before replacing the previous one;
+#              add --pause option - Onno & Claude
+# 2026-12-14 - Normalize the target dir; relative paths work too - Onno & Claude
+
+# We parse the output and error messages of virsh, so they should not be translated.
+export LC_ALL=C
 
 
 ##############################################################
@@ -56,6 +66,14 @@ POLL_INTERVAL=5
 # How often to try to thaw the filesystems of a VM, and seconds between tries
 THAW_TRIES=5
 THAW_RETRY_INTERVAL=5
+# How often to try a virsh command when the job lock of a VM is busy, and seconds
+# between tries. Each try may take 30 seconds extra, the lock timeout of libvirt.
+VIRSH_TRIES=10
+VIRSH_RETRY_INTERVAL=5
+# Fewer tries for aborting a job, so that an interrupt doesn't take minutes.
+VIRSH_ABORT_TRIES=2
+# Prevents concurrent runs. Can be overridden from the environment, for testing.
+LOCKFILE="${LOCKFILE:-/run/libvirt-live-backup.lock}"
 
 ##############################################################
 #   Help Function
@@ -63,11 +81,12 @@ THAW_RETRY_INTERVAL=5
 
 show_help() {
     echo
-    echo " Usage: $MYNAME [ -s | -a | -e | -f | -t | -d | -h ]"
+    echo " Usage: $MYNAME [ -s | -a | -e | -f | -p | -t | -d | -h ]"
     echo "  -a | --all       : Backup all running servers"
     echo "  -d | --debug     : Debug mode (show backup job progress)"
     echo "  -e | --exclude   : Exclude list, comma separated"
     echo "  -f | --file      : File with an exclude list, comma or newline separated"
+    echo "  -p | --pause     : Seconds to pause between VMs, to let disk I/O settle (default: 0)"
     echo "  -s | --single    : Backup a single server (string)"
     echo "  -t | --targetdir : Target dir (Local dir to back up to.)"
     echo "  -h | --help      : Show this menu"
@@ -83,6 +102,8 @@ show_help() {
 ##############################################################
 #   Basic checks
 ##############################################################
+
+PAUSE=0
 
 # Read the given arguments
 while [[ $# -gt 0 ]]
@@ -101,6 +122,9 @@ do
                         ;;
         -f|--file)      EXCLUDE_FILE="$2"
                         shift # past argument
+                        ;;
+        -p|--pause)     PAUSE="$2"
+                        shift # next argument
                         ;;
         -t|--targetdir) TARGETDIR="$2"
                         shift # next argument
@@ -136,6 +160,14 @@ if [[ "$TARGETDIR" == *:* ]] ; then
     exit 1
 fi
 
+# QEMU needs absolute paths. -m: the target dir doesn't have to exist yet.
+TARGETDIR=$(realpath -m -- "$TARGETDIR") || exit 1
+
+if ! [[ "$PAUSE" =~ ^[0-9]+$ ]] ; then
+    echo "ERROR: --pause requires a whole number of seconds, not '$PAUSE'."
+    exit 1
+fi
+
 # Use the exclude file when it is specified, otherwise check for a exclude list from the command line
 if [ -n "$EXCLUDE_FILE" ] && [ -f "$EXCLUDE_FILE" ]; then
     EXCLUDED_VMS=$(cat "$EXCLUDE_FILE" | tr "," "\n")
@@ -153,6 +185,11 @@ if ! which qemu-img >/dev/null 2>&1 ; then
     exit 1
 fi
 
+if ! which flock >/dev/null 2>&1 ; then
+    echo "ERROR: 'flock' (util-linux) is required to prevent concurrent runs."
+    exit 1
+fi
+
 ##############################################################
 #   Functions
 ##############################################################
@@ -160,6 +197,43 @@ fi
 version_ge() {
   # Returns true if version $1 >= version $2.
   [ "$(printf '%s\n' "$1" "$2" | sort -V | head -n 1)" = "$2" ]
+}
+
+acquire_lock() {
+  # The lock is released when the script exits, however it ends.
+  if ! exec 9>>"$LOCKFILE" ; then
+    echo "ERROR: can't open lock file '$LOCKFILE'."
+    exit 1
+  fi
+  if ! flock --nonblock 9 ; then
+    echo "ERROR: another $MYNAME is already running (lock file '$LOCKFILE')."
+    exit 1
+  fi
+}
+
+virsh_retry() {
+  # Runs virsh with the given arguments, at most $1 times. Retries only if the
+  # job lock of the VM is busy, for instance while libvirt finalizes a backup job.
+  # Messages go to stderr, so that stdout can be captured.
+  local tries="$1" try errors result
+  shift
+  for (( try = 1 ; ; try++ )) ; do
+    # Capture only stderr; stdout passes through via fd 4.
+    { errors=$(virsh "$@" 2>&1 >&4 4>&-) ; } 4>&1
+    result=$?
+    if [ $result -eq 0 ] || [ "$try" -ge "$tries" ] \
+       || [[ "$errors" != *"cannot acquire state change lock"* ]] ; then
+      [ -n "$errors" ] && echo "$errors" >&2
+      return $result
+    fi
+    echo "  The job lock is busy for 'virsh $*' (try $try of $tries); retrying in $VIRSH_RETRY_INTERVAL seconds." >&2
+    sleep $VIRSH_RETRY_INTERVAL
+  done
+}
+
+get_job_type() {
+  # Reads the output of domjobinfo from stdin.
+  awk '/^Job type:/ {print $3; exit}'
 }
 
 check_versions() {
@@ -207,8 +281,10 @@ copy_xml() {
   echo "Copying the XML definition of '$VM'..."
   # --inactive: the persistent definition, which is what 'virsh define' needs;
   # not the runtime state of the running VM.
+  # It replaces the previous XML after the backup, together with the images.
+  XMLTMP="$TARGETDIR/$VM.xml.tmp"
   virsh dumpxml --inactive "$VM" > "$xmlfile" \
-  && rsync --archive "$xmlfile" "$TARGETDIR/$VM.xml"
+  && rsync --archive "$xmlfile" "$XMLTMP"
   result=$?
   rm -f "$xmlfile"
   return $result
@@ -262,18 +338,61 @@ create_backup_xml() {
   return $result
 }
 
-wait_for_backup_job() {
-  # Waits until the backup job of $VM is done; returns true if it succeeded.
+check_no_job() {
+  # An earlier run may have left a job running, if it could not determine its
+  # status. Then its .tmp files are still being written, so don't touch them.
   VM="$1"
-  while virsh domjobinfo "$VM" | grep --silent '^Job type: *Unbounded' ; do
-    if [ -n "$DEBUG" ] ; then
-      virsh domjobinfo "$VM" | grep -E '^(Time elapsed|Data processed|Data remaining):'
+  if ! jobinfo=$(virsh_retry $VIRSH_TRIES domjobinfo "$VM") ; then
+    echo "ERROR: can't determine whether '$VM' has a running job."
+    return 1
+  fi
+  jobtype=$(get_job_type <<<"$jobinfo")
+  if [ "$jobtype" != "None" ] ; then
+    echo "ERROR: '$VM' already has a running job (job type '$jobtype')."
+    return 1
+  fi
+}
+
+wait_for_backup_job() {
+  # Waits until the backup job of $VM is done.
+  # Returns 0 if it succeeded, 1 if it failed, 2 if we can't tell.
+  VM="$1"
+  while true ; do
+    if ! jobinfo=$(virsh_retry $VIRSH_TRIES domjobinfo "$VM") ; then
+      # If the VM was shut down, the job is gone and the backup is incomplete.
+      [ "$(virsh domstate "$VM")" = "shut off" ] && return 1
+      return 2
     fi
-    sleep $POLL_INTERVAL
+    jobtype=$(get_job_type <<<"$jobinfo")
+    case "$jobtype" in
+      Unbounded|Bounded)
+        [ -n "$DEBUG" ] && grep -E '^(Time elapsed|Data processed|Data remaining):' <<<"$jobinfo"
+        sleep $POLL_INTERVAL
+        ;;
+      None|Completed|Failed|Cancelled)
+        break
+        ;;
+      *)
+        echo "ERROR: unexpected job type '$jobtype' for '$VM'."
+        return 2
+        ;;
+    esac
   done
-  jobinfo=$(virsh domjobinfo "$VM" --completed)
+  jobinfo=$(virsh_retry $VIRSH_TRIES domjobinfo "$VM" --completed) || return 2
   [ -n "$DEBUG" ] && echo "$jobinfo"
-  grep --silent '^Job type: *Completed' <<<"$jobinfo"
+  case "$(get_job_type <<<"$jobinfo")" in
+    Completed)        return 0 ;;
+    Failed|Cancelled) return 1 ;;
+    *)                return 2 ;;  # 'None': libvirt doesn't know (anymore).
+  esac
+}
+
+keep_tmpfiles() {
+  # Makes cleanup_vm leave the .tmp files alone, because they may be good.
+  echo "       These files are kept until the next backup of '$CURRENT_VM':"
+  printf '         %s\n' "${TMPFILES[@]}" "$XMLTMP"
+  TMPFILES=()
+  XMLTMP=''
 }
 
 thaw_vm() {
@@ -298,6 +417,8 @@ backup_vm() {
     echo "ERROR: VM '$VM' is not running."
     return 1
   fi
+
+  check_no_job "$VM" || return 1
 
   copy_xml "$VM" || return 1
 
@@ -340,20 +461,38 @@ backup_vm() {
   fi
   [ $result -eq 0 ] || return 1
 
-  if ! wait_for_backup_job "$VM" ; then
-    JOB_STARTED=''
+  wait_for_backup_job "$VM"
+  result=$?
+  JOB_STARTED=''
+  if [ $result -eq 2 ] ; then
+    echo "ERROR: can't determine whether the backup job of '$VM' succeeded; it may even be running still."
+    echo "       Please check with: virsh domjobinfo '$VM'"
+    keep_tmpfiles
+    return 1
+  elif [ $result -ne 0 ] ; then
     echo "ERROR: backup job of '$VM' failed."
     return 1
   fi
-  JOB_STARTED=''
 
-  # Replace the previous backup with the new one.
+  # QEMU may have written zeroes instead of holes; punch holes to keep it sparse.
+  # Do this for all disks first, so that a failure leaves the previous backup intact.
   for tmpfile in "${TMPFILES[@]}" ; do
+    fallocate --dig-holes "$tmpfile" || return 1
+  done
+  # Make sure the new backup is really on disk before we replace the previous one.
+  # This also prevents pending writes from piling up when we back up many VMs.
+  if ! sync --file-system "$TARGETDIR" ; then
+    echo "ERROR: could not sync the backup of '$VM' to disk."
+    return 1
+  fi
+  # Replace the previous backup with the new one.
+  for tmpfile in "${TMPFILES[@]}" "$XMLTMP" ; do
     echo "  ${tmpfile%.tmp}"
-    # QEMU may have written zeroes instead of holes; punch holes to keep it sparse.
-    fallocate --dig-holes "$tmpfile" \
-    && mv -f "$tmpfile" "${tmpfile%.tmp}" \
-    || return 1
+    if ! mv -f "$tmpfile" "${tmpfile%.tmp}" ; then
+      echo "ERROR: could not replace '${tmpfile%.tmp}'; the backup of '$VM' may be a mix of old and new files."
+      keep_tmpfiles
+      return 1
+    fi
   done
   [ -n "$thaw_failed" ] && return 1
   echo "Done."
@@ -364,7 +503,7 @@ cleanup_vm() {
   # or temporary files. The VM itself is never changed by the backup.
   if [ -n "$JOB_STARTED" ] ; then
     echo "Aborting backup job of '$CURRENT_VM'..."
-    virsh domjobabort "$CURRENT_VM"
+    virsh_retry $VIRSH_ABORT_TRIES domjobabort "$CURRENT_VM"
   fi
   if [ -n "$FROZEN" ] ; then
     thaw_vm "$CURRENT_VM" || STILL_FROZEN_VMS+=("$CURRENT_VM")
@@ -372,15 +511,20 @@ cleanup_vm() {
   if [ ${#TMPFILES[@]} -gt 0 ] ; then
     rm -f "${TMPFILES[@]}"
   fi
+  if [ -n "$XMLTMP" ] ; then
+    rm -f "$XMLTMP"
+  fi
   JOB_STARTED=''
   FROZEN=''
   TMPFILES=()
+  XMLTMP=''
 }
 
 ##############################################################
 #   Main - start working here
 ##############################################################
 
+acquire_lock
 check_versions
 
 # Did we get a single VM name, or a --all request?
@@ -399,6 +543,7 @@ check_target_dir
 
 # When the script is interrupted, abort the backup job, thaw and clean up.
 TMPFILES=()
+XMLTMP=''
 FAILED_VMS=()
 STILL_FROZEN_VMS=()
 # Backup files written in this run, to detect images with the same name.
@@ -407,6 +552,7 @@ trap cleanup_vm EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
+PAUSE_NEEDED=''
 # fd 3, so nothing in the loop can eat the VM list from stdin.
 while read -r VM <&3 ; do
     [ -z "$VM" ] && continue
@@ -415,6 +561,13 @@ while read -r VM <&3 ; do
         echo "Excluding VM '$VM'."
         continue
     fi
+
+    # Pause only between backups; not for excluded VMs or after the last one.
+    if [ -n "$PAUSE_NEEDED" ] && [ "$PAUSE" -gt 0 ] ; then
+        echo "Pausing $PAUSE seconds..."
+        sleep "$PAUSE"
+    fi
+    PAUSE_NEEDED=1
 
     CURRENT_VM="$VM"
     backup_vm "$VM" || FAILED_VMS+=("$VM")
